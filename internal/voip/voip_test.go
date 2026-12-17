@@ -439,3 +439,69 @@ func TestScannerAndBruteForce(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 }
+
+func TestPolicyFindings(t *testing.T) {
+	l := newLab(t, "network 192.0.2.0/24\nsip-server 192.0.2.5\nrequire srtp\nmax-setup 3s\ndscp 46")
+	cleanCall(l)
+	// A rogue registrar answers desk 3.
+	r := req("REGISTER", "sip:rogue", "reg-203", "203", "203", 1)
+	l.sip(at(1), "192.0.2.23:5060", "198.51.100.66:5060", r)
+	l.sip(at(1.1), "198.51.100.66:5060", "192.0.2.23:5060", resp(200, "OK", r))
+	// A slow call to the trunk that fails.
+	inv := withSDP(req("INVITE", "sip:0215550199@pbx", "fail", "201", "0215550199", 1), "192.0.2.21:16400", false, 0)
+	l.sip(at(50), desk1, pbx, inv)
+	l.sip(at(55), pbx, desk1, resp(183, "Session Progress", inv))
+	l.sip(at(58), pbx, desk1, resp(503, "Service Unavailable", inv))
+	// A busy one and a cancelled one are not failures.
+	busy := req("INVITE", "sip:202@pbx", "busy", "201", "202", 1)
+	l.sip(at(60), desk1, pbx, busy)
+	l.sip(at(60.2), pbx, desk1, resp(486, "Busy Here", busy))
+	cancel := req("INVITE", "sip:202@pbx", "cancel", "201", "202", 1)
+	l.sip(at(61), desk1, pbx, cancel)
+	l.sip(at(62), desk1, pbx, req("CANCEL", "sip:202@pbx", "cancel", "201", "202", 1))
+	l.sip(at(62.1), pbx, desk1, resp(487, "Request Terminated", cancel))
+	ringing := req("INVITE", "sip:202@pbx", "ringing", "201", "202", 1)
+	l.sip(at(63), desk1, pbx, ringing)
+	l.sip(at(63.5), pbx, desk1, resp(180, "Ringing", ringing))
+	trying := req("INVITE", "sip:202@pbx", "trying", "201", "202", 1)
+	l.sip(at(64), desk1, pbx, trying)
+	// Unreadable messages.
+	l.send(at(70), "192.0.2.40:5060", pbx, 0, []byte("INVITE sip:x SIP/2.0\r\nno colon\r\n\r\n"))
+	l.send(at(70), "192.0.2.41:16385", "192.0.2.40:16385", 0, []byte{0x81, 201, 0, 9, 0, 0, 0, 0})
+	bad := req("INVITE", "sip:202@pbx", "badsdp", "201", "202", 1, sip.Header{Name: "Content-Type", Value: "application/sdp"})
+	bad.Body = []byte("v=0\r\nc=IN IP4 nowhere\r\n")
+	l.sip(at(71), desk1, pbx, bad)
+	// A timestamp jump and a stream with the wrong mark.
+	f := &flow{src: "192.0.2.24:16384", dst: "192.0.2.25:16384", ssrc: 77, dscp: 0}
+	l.play(f, 80, 100, nil, nil)
+	f.ts += 8000 * 5
+	l.play(f, 82, 100, nil, nil)
+
+	fs := l.a.Findings()
+	c := codes(fs)
+	want := map[string]int{"unknown-server": 1, "srtp-required": 1, "slow-setup": 1, "failed-call": 1, "malformed": 2, "timestamp-jump": 1, "no-dscp": 1, "plain-sip": 1}
+	for code, n := range want {
+		if c[code] != n {
+			t.Errorf("%s: %d, want %d (%v)", code, c[code], n, c)
+		}
+	}
+	if f := find(t, fs, "unknown-server", "198.51.100.66"); f.Detail != "answered registrations of 192.0.2.23" {
+		t.Fatal(f.Detail)
+	}
+	if f := find(t, fs, "failed-call", "fail"); f.Detail != "ended with 503 Service Unavailable after 8.0s" {
+		t.Fatal(f.Detail)
+	}
+	if f := find(t, fs, "slow-setup", "fail"); f.Detail != "took 5.0s from INVITE to ringing, more than 3s" {
+		t.Fatal(f.Detail)
+	}
+	states := map[string]string{}
+	for _, c := range l.a.Calls() {
+		states[c.ID] = c.State
+	}
+	if states["busy"] != "busy" || states["cancel"] != "cancelled" || states["ringing"] != "ringing" || states["trying"] != "trying" || states["fail"] != "failed" {
+		t.Fatal(states)
+	}
+	if s := l.a.Summary(); s.Malformed != 3 || s.Failed != 1 {
+		t.Fatalf("%+v", s)
+	}
+}
