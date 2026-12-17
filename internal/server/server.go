@@ -73,6 +73,9 @@ func New(opt Options) *Server {
 		writeJSON(w, http.StatusOK, s.opt.Set.Infos())
 	}))
 	s.mux.Handle("GET /api/captures/{id}", s.guard(s.view))
+	s.mux.Handle("GET /api/captures/{id}/calls/{call}", s.guard(s.call))
+	s.mux.Handle("GET /api/captures/{id}/streams/{stream}", s.guard(s.streamDetail))
+	s.mux.Handle("GET /api/captures/{id}/endpoints/{addr}", s.guard(s.endpoint))
 	s.mux.Handle("GET /api/captures/{id}/learn", s.guard(s.learn))
 	s.mux.Handle("GET /api/captures/{id}/report", s.guard(s.report))
 	s.mux.Handle("GET /api/policy", s.guard(s.policy))
@@ -136,6 +139,49 @@ func addrParam(w http.ResponseWriter, r *http.Request) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	return a.Unmap(), true
+}
+
+func (s *Server) endpoint(w http.ResponseWriter, r *http.Request) {
+	c := s.capture(w, r)
+	if c == nil {
+		return
+	}
+	a, ok := addrParam(w, r)
+	if !ok {
+		return
+	}
+	d, ok := c.Endpoint(a)
+	if !ok {
+		writeError(w, http.StatusNotFound, "no such endpoint in this capture")
+		return
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+func (s *Server) call(w http.ResponseWriter, r *http.Request) {
+	c := s.capture(w, r)
+	if c == nil {
+		return
+	}
+	d, ok := c.Call(r.PathValue("call"))
+	if !ok {
+		writeError(w, http.StatusNotFound, "no such call in this capture")
+		return
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+func (s *Server) streamDetail(w http.ResponseWriter, r *http.Request) {
+	c := s.capture(w, r)
+	if c == nil {
+		return
+	}
+	d, ok := c.Stream(r.PathValue("stream"))
+	if !ok {
+		writeError(w, http.StatusNotFound, "no such stream in this capture")
+		return
+	}
+	writeJSON(w, http.StatusOK, d)
 }
 
 // Draft is a policy learned from a capture.
