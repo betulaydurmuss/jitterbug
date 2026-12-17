@@ -624,3 +624,27 @@ func TestNetworksWithoutRegistrations(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+func TestHelpers(t *testing.T) {
+	if itoa(0) != "0" || itoa(503) != "503" || plural(1, "call") != "1 call" || plural(2, "call") != "2 calls" {
+		t.Fatal("helpers")
+	}
+	if Rank("bad") != 3 || Rank("warn") != 2 || Rank("info") != 1 || Rank("") != 0 {
+		t.Fatal("rank")
+	}
+	if CheckFor("poor-mos").Level != Bad || catalogIndex("nope") != len(Checks) {
+		t.Fatal("catalog")
+	}
+	if median(nil) != 0 || median([]float64{3, 1, 2}) != 2 || ratio(1, 0) != 0 {
+		t.Fatal("median")
+	}
+	if protoOf(&call{}) != "RTP/AVP" || protoOf(&call{offer: &sip.Media{Proto: "RTP/SAVP"}}) != "RTP/SAVP" {
+		t.Fatal("proto")
+	}
+	if mediaView(nil) != nil || since(time.Time{}, t0) != 0 {
+		t.Fatal("views")
+	}
+	if label(&endpoint{addr: netip.MustParseAddr("192.0.2.9"), agents: []string{"Grandstream GXP2170 1.0"}}) != "Grandstream" {
+		t.Fatal("label")
+	}
+}
