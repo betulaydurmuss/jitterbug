@@ -1,6 +1,7 @@
 package rtp
 
 import (
+	"math"
 	"strings"
 )
 
@@ -65,4 +66,51 @@ func Static(pt uint8) (Codec, bool) {
 		return Codec{}, false
 	}
 	return known[n], true
+}
+
+// Quality is the E-model's view of one direction of a call.
+type Quality struct {
+	// R is the transmission rating, 0 to 100; MOS the mean opinion score
+	// it maps to, 1 to 4.5.
+	R   float64 `json:"r"`
+	MOS float64 `json:"mos"`
+	// Delay is the mouth-to-ear delay in milliseconds the rating used.
+	Delay float64 `json:"delay"`
+	// Loss is the share of packets lost or discarded as late, in percent.
+	Loss float64 `json:"loss"`
+	// Ie is the effective equipment impairment after loss.
+	Ie float64 `json:"ie"`
+}
+
+// Rate works out the E-model rating of a codec with a one-way delay in
+// milliseconds, a loss in percent and a burst ratio (1 for random loss,
+// more when losses come together). Every other input is the G.107
+// default.
+func Rate(c Codec, delay, loss, burst float64) Quality {
+	if burst < 1 {
+		burst = 1
+	}
+	loss = math.Max(0, math.Min(loss, 100))
+	ie := c.Ie
+	if loss > 0 {
+		ie = c.Ie + (95-c.Ie)*loss/(loss/burst+c.Bpl)
+	}
+	id := 0.024 * delay
+	if delay > 177.3 {
+		id += 0.11 * (delay - 177.3)
+	}
+	r := 93.2 - id - ie
+	return Quality{R: math.Max(0, r), MOS: MOS(r), Delay: delay, Loss: loss, Ie: ie}
+}
+
+// MOS maps a rating to a mean opinion score.
+func MOS(r float64) float64 {
+	switch {
+	case r <= 0:
+		return 1
+	case r >= 100:
+		return 4.5
+	}
+	// The curve dips just under 1 for R below about 6.5; G.107 means 1.
+	return max(1, 1+0.035*r+r*(r-60)*(100-r)*7e-6)
 }
