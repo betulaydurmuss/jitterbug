@@ -253,3 +253,61 @@ func prefix(s string) (netip.Prefix, error) {
 	}
 	return pr, nil
 }
+
+// Format writes a policy in the form Load reads, with a comment on top.
+func Format(w io.Writer, p *Policy, comment string) error {
+	var b strings.Builder
+	for _, l := range strings.Split(strings.TrimSpace(comment), "\n") {
+		if l != "" {
+			fmt.Fprintf(&b, "# %s\n", l)
+		}
+	}
+	block := func(lines ...string) {
+		var kept []string
+		for _, l := range lines {
+			if l != "" {
+				kept = append(kept, l)
+			}
+		}
+		if len(kept) > 0 {
+			b.WriteString("\n" + strings.Join(kept, "\n") + "\n")
+		}
+	}
+	list := func(name string, xs []string) string {
+		if len(xs) == 0 {
+			return ""
+		}
+		return name + " " + strings.Join(xs, " ")
+	}
+	var nets, servers []string
+	for _, pr := range p.Networks {
+		nets = append(nets, pr.String())
+	}
+	for _, a := range p.SIPServers {
+		servers = append(servers, a.String())
+	}
+	block(list("network", nets), list("sip-server", servers))
+	opt := func(set bool, s string) string {
+		if !set {
+			return ""
+		}
+		return s
+	}
+	block(
+		opt(p.MinMOS > 0, "min-mos "+strconv.FormatFloat(p.MinMOS, 'f', -1, 64)),
+		opt(p.MaxJitter > 0, "max-jitter "+p.MaxJitter.String()),
+		opt(p.MaxLoss > 0, "max-loss "+strconv.FormatFloat(p.MaxLoss, 'f', -1, 64)+"%"),
+		opt(p.JitterBuffer > 0, "jitter-buffer "+p.JitterBuffer.String()),
+		opt(p.MaxSetup > 0, "max-setup "+p.MaxSetup.String()),
+	)
+	dscp := ""
+	switch {
+	case p.DSCP < 0:
+		dscp = "dscp off"
+	case p.DSCP > 0:
+		dscp = "dscp " + strconv.Itoa(p.DSCP)
+	}
+	block(dscp, opt(p.RequireSRTP, "require srtp"))
+	_, err := io.WriteString(w, b.String())
+	return err
+}

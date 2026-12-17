@@ -3,6 +3,7 @@ package policy
 import (
 	"errors"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -94,5 +95,28 @@ func TestLoadErrors(t *testing.T) {
 	}
 	if _, err := Load(failReader{}, "p"); !errors.Is(err, errBoom) {
 		t.Fatal(err)
+	}
+}
+
+func TestFormatRoundTrip(t *testing.T) {
+	for _, text := range []string{sample, "dscp off\n", "network 192.0.2.0/24\n", ""} {
+		p, err := Load(strings.NewReader(text), "p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		if err := Format(&b, p, "Learned.\n\nCheck it."); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(b.String(), "# Learned.\n# Check it.\n") {
+			t.Fatal(b.String())
+		}
+		back, err := Load(strings.NewReader(b.String()), "p")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(back, p) {
+			t.Fatalf("%s\n%+v\n%+v", b.String(), back, p)
+		}
 	}
 }
