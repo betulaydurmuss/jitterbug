@@ -2,6 +2,7 @@ package rtp
 
 import (
 	"errors"
+	"math"
 	"reflect"
 	"testing"
 )
@@ -113,5 +114,55 @@ func TestSeq(t *testing.T) {
 		if got := Seq(c.a, c.b); got != c.want {
 			t.Errorf("%d %d: %d", c.a, c.b, got)
 		}
+	}
+}
+
+func TestCodecs(t *testing.T) {
+	if c, ok := Static(0); !ok || c.Name != "PCMU" || c.Rate != 8000 || !c.Voice() {
+		t.Fatal(c)
+	}
+	if _, ok := Static(96); ok {
+		t.Fatal("dynamic type is not static")
+	}
+	if c, ok := Named("opus", 48000); !ok || c.Rate != 48000 || c.Name != "opus" {
+		t.Fatal(c)
+	}
+	if c, ok := Named("telephone-event", 16000); !ok || c.Rate != 8000 || c.Voice() {
+		t.Fatal(c)
+	}
+	if c, ok := Named("weird", 22050); ok || c.Rate != 22050 || c.Name != "weird" {
+		t.Fatal(c)
+	}
+}
+
+func TestRate(t *testing.T) {
+	pcmu, _ := Static(0)
+	g729, _ := Static(18)
+	clean := Rate(pcmu, 0, 0, 1)
+	if math.Abs(clean.R-93.2) > 1e-9 || clean.MOS < 4.4 || clean.MOS > 4.42 {
+		t.Fatal(clean)
+	}
+	if q := Rate(g729, 0, 0, 1); math.Abs(q.R-82.2) > 1e-9 {
+		t.Fatal(q)
+	}
+	// Loss hurts, more so when it comes in bursts; delay past 177ms hurts
+	// faster.
+	random := Rate(pcmu, 40, 5, 1)
+	bursty := Rate(pcmu, 40, 5, 3)
+	if !(random.MOS < clean.MOS && bursty.MOS < random.MOS) {
+		t.Fatal(random, bursty)
+	}
+	near, far := Rate(pcmu, 170, 0, 1), Rate(pcmu, 300, 0, 1)
+	if (near.R - far.R) < 0.024*130 {
+		t.Fatal(near, far)
+	}
+	if q := Rate(pcmu, 0, 150, 0.5); q.Loss != 100 || q.MOS < 1 {
+		t.Fatal(q)
+	}
+	if q := Rate(pcmu, 2000, 50, 1); q.R != 0 || q.MOS != 1 {
+		t.Fatal(q)
+	}
+	if MOS(120) != 4.5 || MOS(-3) != 1 {
+		t.Fatal("bounds")
 	}
 }
