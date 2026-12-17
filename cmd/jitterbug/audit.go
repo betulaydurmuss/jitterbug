@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,8 +20,11 @@ import (
 func init() {
 	register(command{"audit", "check the calls in captures, against a policy if given", auditCmd})
 	register(command{"calls", "list the SIP calls, with their setup, length and score", callsCmd})
+	register(command{"call", "show one call: its SIP ladder, SDP, media and findings", callCmd})
 	register(command{"streams", "list the RTP streams with loss, jitter and MOS", streamsCmd})
+	register(command{"stream", "show one stream and its quality second by second", streamCmd})
 	register(command{"endpoints", "list the phones, servers and others that took part", endpointsCmd})
+	register(command{"endpoint", "show one endpoint: its calls, streams and findings", endpointCmd})
 }
 
 // loadPolicy reads the policy file named, or returns nil for none.
@@ -182,6 +187,57 @@ var (
 	callsCmd     = listCmd("calls", func(w io.Writer, v capture.View, f string) error { return report.Calls(w, v.Calls, f) })
 	streamsCmd   = listCmd("streams", func(w io.Writer, v capture.View, f string) error { return report.Streams(w, v.Streams, f) })
 	endpointsCmd = listCmd("endpoints", func(w io.Writer, v capture.View, f string) error { return report.Endpoints(w, v.Endpoints, f) })
+)
+
+// detailCmd is a command that shows one thing of a capture, named by a
+// flag.
+func detailCmd(name, flagName, flagHelp string, show func(c *capture.Capture, key string, w io.Writer, format string) error) func([]string, io.Writer, io.Writer) error {
+	return func(args []string, stdout, stderr io.Writer) error {
+		fs := newFlags(name, stderr, "-"+flagName+" "+flagName+" capture.pcap[ng]...")
+		cf := addCaptureFlags(fs)
+		key := fs.String(flagName, "", flagHelp)
+		format := fs.String("format", "table", "output: table, json or markdown")
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		if fs.NArg() == 0 || *key == "" {
+			fs.Usage()
+			return errUsage
+		}
+		c, _, err := cf.open(fs.Args(), stderr)
+		if err != nil {
+			return err
+		}
+		return show(c, *key, stdout, *format)
+	}
+}
+
+var (
+	callCmd = detailCmd("call", "id", "Call-ID of the call, as calls lists it", func(c *capture.Capture, id string, w io.Writer, f string) error {
+		d, ok := c.Call(id)
+		if !ok {
+			return errors.New("no call with that Call-ID; run calls to list them")
+		}
+		return report.CallDetail(w, d, f)
+	})
+	streamCmd = detailCmd("stream", "id", "stream, as streams lists it (s1, s2...)", func(c *capture.Capture, id string, w io.Writer, f string) error {
+		d, ok := c.Stream(id)
+		if !ok {
+			return errors.New("no stream with that name; run streams to list them")
+		}
+		return report.StreamDetail(w, d, f)
+	})
+	endpointCmd = detailCmd("endpoint", "addr", "address of the endpoint", func(c *capture.Capture, addr string, w io.Writer, f string) error {
+		a, err := netip.ParseAddr(addr)
+		if err != nil {
+			return fmt.Errorf("-addr: %w", err)
+		}
+		d, ok := c.Endpoint(a.Unmap())
+		if !ok {
+			return errors.New("no voice traffic from that address; run endpoints to list them")
+		}
+		return report.EndpointDetail(w, d, f)
+	})
 )
 
 // count writes n with its noun, plural when n is not one.
