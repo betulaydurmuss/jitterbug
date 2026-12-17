@@ -398,3 +398,44 @@ func TestOneWayMismatchAndInjection(t *testing.T) {
 		t.Fatal(f.Detail)
 	}
 }
+
+func TestScannerAndBruteForce(t *testing.T) {
+	l := newLab(t, "")
+	cleanCall(l)
+	const sc = "203.0.113.99:5070"
+	for i := range 12 {
+		o := req("OPTIONS", "sip:"+itoa(100+i)+"@192.0.2.5", "scan-"+itoa(i), "100", itoa(100+i), 1, sip.Header{Name: "User-Agent", Value: "friendly-scanner"})
+		l.sip(at(20+float64(i)*0.1), sc, pbx, o)
+		l.sip(at(20.01+float64(i)*0.1), pbx, sc, resp(404, "Not Found", o))
+	}
+	const guesser = "203.0.113.98:5070"
+	for i := range 15 {
+		r := req("REGISTER", "sip:pbx", "brute", "201", "201", i+1, sip.Header{Name: "Authorization", Value: `Digest username="201", response="` + itoa(i) + `"`})
+		l.sip(at(30+float64(i)*0.2), guesser, pbx, r)
+		l.sip(at(30.01+float64(i)*0.2), pbx, guesser, resp(403, "Forbidden", r))
+	}
+	// Many extensions asked by one host without a telling user agent.
+	const quiet = "203.0.113.97:5060"
+	for i := range 10 {
+		inv := req("INVITE", "sip:"+itoa(300+i)+"@pbx", "q-"+itoa(i), "x", itoa(300+i), 1)
+		l.sip(at(40+float64(i)), quiet, pbx, inv)
+	}
+	fs := l.a.Findings()
+	if f := find(t, fs, "sip-scanner", "203.0.113.99"); f.Detail != `calls itself "friendly-scanner" and asked for 12 extensions within 1m0s` || f.Count != 12 {
+		t.Fatal(f)
+	}
+	if f := find(t, fs, "register-bruteforce", "203.0.113.98"); f.Detail != "sent 15 REGISTER requests with credentials and 0 were accepted" || f.Count != 15 {
+		t.Fatal(f)
+	}
+	find(t, fs, "sip-scanner", "203.0.113.97")
+	kinds := map[string]string{}
+	for _, e := range l.a.Endpoints() {
+		kinds[e.Addr] = e.Kind
+	}
+	if kinds["203.0.113.99"] != "scanner" || kinds["203.0.113.98"] != "scanner" || kinds["203.0.113.97"] != "scanner" {
+		t.Fatal(kinds)
+	}
+	if s := l.a.Summary(); s.Calls != 11 || s.Failed != 0 {
+		t.Fatalf("%+v", s)
+	}
+}
