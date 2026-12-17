@@ -339,3 +339,24 @@ func TestImpairments(t *testing.T) {
 		t.Errorf("incoming stream should be below the policy: %+v", i)
 	}
 }
+
+func TestReorderAndWrap(t *testing.T) {
+	l := newLab(t, "")
+	f := &flow{src: m1, dst: m2, ssrc: 9, seq: 65530, dscp: 46}
+	l.play(f, 0, 20, nil, nil)
+	// Packet 20 and 21 swapped.
+	p21 := rtp.Packet{Seq: f.seq + 1, Timestamp: f.ts + 160, SSRC: 9}
+	p20 := rtp.Packet{Seq: f.seq, Timestamp: f.ts, SSRC: 9}
+	l.send(at(0.42), m1, m2, 46, p21.Marshal())
+	l.send(at(0.43), m1, m2, 46, p20.Marshal())
+	f.seq += 2
+	f.ts += 320
+	l.play(f, 0.44, 40, nil, nil)
+	// One packet twice.
+	dup := rtp.Packet{Seq: f.seq - 1, Timestamp: f.ts - 160, SSRC: 9}
+	l.send(at(1.3), m1, m2, 46, dup.Marshal())
+	s := l.a.Streams()[0]
+	if s.Expected != 62 || s.Lost != 0 || s.OutOfOrder != 1 || s.Packets != 63 || s.Duplicates != 1 {
+		t.Fatalf("%+v", s)
+	}
+}
