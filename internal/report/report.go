@@ -547,6 +547,37 @@ func sortedKeys(m map[string]int) []string {
 	return out
 }
 
+// Checks writes the catalog of findings.
+func Checks(w io.Writer, format string) error {
+	if err := checkFormat(format); err != nil {
+		return err
+	}
+	switch format {
+	case JSON:
+		return writeJSON(w, voip.Checks)
+	case Markdown:
+		var b strings.Builder
+		for _, c := range voip.Checks {
+			pol := ""
+			if c.Policy {
+				pol = ", needs a policy"
+			}
+			fmt.Fprintf(&b, "## %s (%s%s)\n\n**%s.** %s\n\n*What to do:* %s\n\n", c.Code, c.Level, pol, mdEscape(c.Title), mdEscape(c.Why), mdEscape(c.Fix))
+		}
+		return flush(w, &b, nil)
+	}
+	out := make([][]string, 0, len(voip.Checks))
+	for _, c := range voip.Checks {
+		pol := ""
+		if c.Policy {
+			pol = "policy"
+		}
+		out = append(out, []string{c.Level, c.Code, c.Title, pol})
+	}
+	var b strings.Builder
+	return flush(w, &b, table(&b, false, []string{"level", "code", "title", "needs"}, out))
+}
+
 func orDash(s string) string {
 	if s == "" {
 		return "-"
