@@ -1,0 +1,308 @@
+package voip
+
+import (
+	"math/rand/v2"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/betulaydurmuss/jitterbug/internal/packet"
+	"github.com/betulaydurmuss/jitterbug/internal/policy"
+	"github.com/betulaydurmuss/jitterbug/internal/rtp"
+	"github.com/betulaydurmuss/jitterbug/internal/sip"
+)
+
+var t0 = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+// lab is a small voice network that sends datagrams into an auditor.
+type lab struct {
+	a   *Auditor
+	rng *rand.Rand
+}
+
+func newLab(t testing.TB, pol string, tune ...func(*Options)) *lab {
+	t.Helper()
+	opt := DefaultOptions()
+	if pol != "" {
+		p, err := policy.Load(strings.NewReader(pol), "test.policy")
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt.Policy = p
+	}
+	for _, f := range tune {
+		f(&opt)
+	}
+	if err := opt.Check(); err != nil {
+		t.Fatal(err)
+	}
+	return &lab{a: New(opt), rng: rand.New(rand.NewPCG(1, 2))} //nolint:gosec // a fixed seed keeps tests repeatable
+}
+
+func ap(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
+
+func at(sec float64) time.Time { return t0.Add(time.Duration(sec * float64(time.Second))) }
+
+func (l *lab) send(ts time.Time, src, dst string, dscp uint8, payload []byte) {
+	s, d := ap(src), ap(dst)
+	l.a.Add(packet.Packet{Src: s.Addr(), Dst: d.Addr(), SrcPort: s.Port(), DstPort: d.Port(), TTL: 64, DSCP: dscp,
+		Payload: payload, Len: len(payload)}, ts)
+}
+
+func (l *lab) sip(ts time.Time, src, dst string, m sip.Message) { l.send(ts, src, dst, 0, m.Marshal()) }
+
+func req(method, uri, id, from, to string, cseq int, extra ...sip.Header) sip.Message {
+	h := []sip.Header{
+		{Name: "Via", Value: "SIP/2.0/UDP x;branch=z9hG4bK-" + id},
+		{Name: "From", Value: "<sip:" + from + "@pbx>;tag=1"},
+		{Name: "To", Value: "<sip:" + to + "@pbx>"},
+		{Name: "Call-ID", Value: id},
+		{Name: "CSeq", Value: itoa(cseq) + " " + method},
+	}
+	return sip.Message{Method: method, URI: uri, Headers: append(h, extra...)}
+}
+
+func resp(status int, reason string, r sip.Message, extra ...sip.Header) sip.Message {
+	var h []sip.Header
+	for _, x := range r.Headers {
+		if x.Name != "Authorization" && x.Name != "User-Agent" && x.Name != "Content-Type" {
+			h = append(h, x)
+		}
+	}
+	return sip.Message{Status: status, Reason: reason, Headers: append(h, extra...)}
+}
+
+func withSDP(m sip.Message, ep string, crypto bool, pts ...uint8) sip.Message {
+	e := ap(ep)
+	types := map[uint8]string{0: "PCMU/8000", 8: "PCMA/8000", 18: "G729/8000", 101: "telephone-event/8000", 96: "opus/48000/2"}
+	md := sip.Media{Kind: "audio", Addr: e.Addr(), Port: e.Port(), Proto: "RTP/AVP", Types: map[uint8]string{}, Order: pts, Direction: "sendrecv", Crypto: crypto}
+	if crypto {
+		md.Proto = "RTP/SAVP"
+	}
+	for _, pt := range pts {
+		md.Types[pt] = types[pt]
+	}
+	m.Headers = append(m.Headers, sip.Header{Name: "Content-Type", Value: "application/sdp"})
+	m.Body = md.Marshal("- 1 1 IN IP4 " + e.Addr().String())
+	return m
+}
+
+// dial runs the signalling of a call through a proxy: INVITE, 100, 180,
+// 200 with SDP, ACK. It returns the INVITE.
+func (l *lab) dial(start float64, id, caller, proxy, callee, from, to, callerMedia, calleeMedia string, crypto bool, pts ...uint8) sip.Message {
+	inv := withSDP(req("INVITE", "sip:"+to+"@pbx", id, from, to, 1, sip.Header{Name: "User-Agent", Value: "DeskPhone/4.2"}), callerMedia, crypto, pts...)
+	l.sip(at(start), caller, proxy, inv)
+	l.sip(at(start+0.01), proxy, caller, resp(100, "Trying", inv))
+	l.sip(at(start+0.02), proxy, callee, inv)
+	l.sip(at(start+0.3), callee, proxy, resp(180, "Ringing", inv))
+	l.sip(at(start+0.31), proxy, caller, resp(180, "Ringing", inv))
+	ok := withSDP(resp(200, "OK", inv), calleeMedia, crypto, pts[0])
+	l.sip(at(start+2), callee, proxy, ok)
+	l.sip(at(start+2.01), proxy, caller, ok)
+	ack := req("ACK", "sip:"+to+"@pbx", id, from, to, 1)
+	l.sip(at(start+2.05), caller, proxy, ack)
+	l.sip(at(start+2.06), proxy, callee, ack)
+	return inv
+}
+
+func (l *lab) hangup(when float64, id, caller, proxy, callee, from, to string) {
+	bye := req("BYE", "sip:"+to+"@pbx", id, from, to, 2)
+	l.sip(at(when), caller, proxy, bye)
+	l.sip(at(when+0.01), proxy, callee, bye)
+	l.sip(at(when+0.05), callee, proxy, resp(200, "OK", bye))
+	l.sip(at(when+0.06), proxy, caller, resp(200, "OK", bye))
+}
+
+// flow is one direction of media.
+type flow struct {
+	src, dst string
+	ssrc     uint32
+	pt       uint8
+	seq      uint16
+	ts       uint32
+	dscp     uint8
+	step     uint32
+	started  bool
+}
+
+// play sends n packets 20ms apart from start. lose says which are never
+// sent; delay how late each one arrives.
+func (l *lab) play(f *flow, start float64, n int, lose func(i int) bool, delay func(i int) float64) {
+	if f.step == 0 {
+		f.step = 160
+	}
+	for i := range n {
+		p := rtp.Packet{PayloadType: f.pt, Seq: f.seq, Timestamp: f.ts, SSRC: f.ssrc, Payload: make([]byte, 20), Marker: !f.started}
+		f.started = true
+		f.seq++
+		f.ts += f.step
+		if lose != nil && lose(i) {
+			continue
+		}
+		d := 0.0
+		if delay != nil {
+			d = delay(i)
+		}
+		l.send(at(start+float64(i)*0.02+d), f.src, f.dst, f.dscp, p.Marshal())
+	}
+}
+
+func (l *lab) rtcp(when float64, src, dst string, rs ...rtp.Report) {
+	l.send(at(when), src, dst, 46, rtp.Compound(rs...))
+}
+
+func codes(fs []Finding) map[string]int {
+	out := map[string]int{}
+	for _, f := range fs {
+		out[f.Code]++
+	}
+	return out
+}
+
+func find(t testing.TB, fs []Finding, code, subject string) Finding {
+	t.Helper()
+	for _, f := range fs {
+		if f.Code == code && (subject == "" || f.Subject == subject) {
+			return f
+		}
+	}
+	t.Fatalf("no %s finding about %q in %+v", code, subject, fs)
+	return Finding{}
+}
+
+const (
+	pbx   = "192.0.2.5:5060"
+	desk1 = "192.0.2.21:5060"
+	desk2 = "192.0.2.22:5060"
+	m1    = "192.0.2.21:16384"
+	m2    = "192.0.2.22:16384"
+)
+
+func (l *lab) register(when float64, phone, user string) {
+	r := req("REGISTER", "sip:pbx", "reg-"+user, user, user, 1, sip.Header{Name: "User-Agent", Value: "DeskPhone/4.2"})
+	l.sip(at(when), phone, pbx, r)
+	l.sip(at(when+0.01), pbx, phone, resp(401, "Unauthorized", r, sip.Header{Name: "WWW-Authenticate", Value: `Digest realm="pbx", nonce="1"`}))
+	r2 := req("REGISTER", "sip:pbx", "reg-"+user, user, user, 2, sip.Header{Name: "Authorization", Value: `Digest username="` + user + `"`})
+	l.sip(at(when+0.02), phone, pbx, r2)
+	l.sip(at(when+0.03), pbx, phone, resp(200, "OK", r2, sip.Header{Name: "Server", Value: "OfficePBX/18"}))
+}
+
+// cleanCall is a ten-second call between two desks that registered.
+func cleanCall(l *lab) {
+	l.register(0, desk1, "201")
+	l.register(0.5, desk2, "202")
+	l.dial(1, "call-1", desk1, pbx, desk2, "201", "202", m1, m2, false, 0, 101)
+	a := &flow{src: m1, dst: m2, ssrc: 0x1111, dscp: 46}
+	b := &flow{src: m2, dst: m1, ssrc: 0x2222, dscp: 46}
+	l.play(a, 3.1, 500, nil, nil)
+	l.play(b, 3.1, 500, nil, nil)
+	sr := rtp.Report{Type: rtp.TypeSR, SSRC: 0x1111, NTP: 0x0000_1234_5678_0000, Packets: 250}
+	l.rtcp(8, "192.0.2.21:16385", "192.0.2.22:16385", sr, rtp.Report{Type: rtp.TypeSDES, SSRC: 0x1111, CNAME: "201@192.0.2.21"})
+	rr := rtp.Report{Type: rtp.TypeRR, SSRC: 0x2222, Blocks: []rtp.Block{{SSRC: 0x1111, FractionLost: 0, LSR: 0x1234_5678, DLSR: 65536 / 10, Jitter: 8}}}
+	l.rtcp(8.14, "192.0.2.22:16385", "192.0.2.21:16385", rr)
+	l.rtcp(9, "192.0.2.22:16385", "192.0.2.21:16385", rtp.Report{Type: rtp.TypeSR, SSRC: 0x2222})
+	l.hangup(13.2, "call-1", desk1, pbx, desk2, "201", "202")
+}
+
+func TestOptionsCheck(t *testing.T) {
+	for _, f := range []func(*Options){
+		func(o *Options) { o.StreamMin = 1 },
+		func(o *Options) { o.ScanUsers = 1 },
+		func(o *Options) { o.ScanWindow = 0 },
+		func(o *Options) { o.BruteFails = 0 },
+		func(o *Options) { o.MaxCalls = 0 },
+	} {
+		o := DefaultOptions()
+		f(&o)
+		if o.Check() == nil {
+			t.Errorf("%+v passed", o)
+		}
+	}
+}
+
+func TestProtocol(t *testing.T) {
+	r := rtp.Packet{PayloadType: 0, Seq: 1, SSRC: 1}.Marshal()
+	for _, c := range []struct {
+		p    packet.Packet
+		want int
+		ok   bool
+	}{
+		{packet.Packet{SrcPort: 5060, DstPort: 5060, Payload: []byte("x")}, SIP, true},
+		{packet.Packet{SrcPort: 5070, DstPort: 40000, Payload: []byte("OPTIONS sip:100@x SIP/2.0\r\n")}, SIP, true},
+		{packet.Packet{SrcPort: 5070, DstPort: 40000, Payload: []byte("SIP/2.0 200 OK\r\n\r\n")}, SIP, true},
+		{packet.Packet{SrcPort: 16384, DstPort: 16384, Payload: r}, RTP, true},
+		{packet.Packet{SrcPort: 16385, DstPort: 16385, Payload: rtp.Report{Type: rtp.TypeRR}.Marshal()}, RTCP, true},
+		{packet.Packet{SrcPort: 53, DstPort: 40000, Payload: r}, 0, false},
+		{packet.Packet{SrcPort: 40000, DstPort: 5353, Payload: r}, 0, false},
+		{packet.Packet{SrcPort: 40000, DstPort: 40002, Payload: r[:8]}, 0, false},
+		{packet.Packet{SrcPort: 40000, DstPort: 40002, Payload: append([]byte{0x80, 50}, r[2:]...)}, 0, false},
+		{packet.Packet{SrcPort: 40000, DstPort: 40002, Payload: append([]byte{0x40}, r[1:]...)}, 0, false},
+		{packet.Packet{SrcPort: 40000, DstPort: 40002, Payload: []byte("GET / HTTP/1.1\r\n")}, 0, false},
+	} {
+		got, ok := Protocol(c.p)
+		if got != c.want || ok != c.ok {
+			t.Errorf("%d→%d %.20q: %d %v", c.p.SrcPort, c.p.DstPort, c.p.Payload, got, ok)
+		}
+	}
+}
+
+func TestCleanCall(t *testing.T) {
+	l := newLab(t, "")
+	cleanCall(l)
+	a := l.a
+	s := a.Summary()
+	if s.Calls != 1 || s.Answered != 1 || s.Streams != 2 || s.RTP != 1000 || s.RTCP != 3 || s.Bad != 0 || s.Warn != 0 ||
+		s.MOS < 4.3 || s.WorstMOS < 4.3 || len(s.Networks) != 1 || s.Networks[0] != "192.0.2.0/24" || s.Endpoints != 3 {
+		t.Fatalf("%+v\n%+v", s, a.Findings())
+	}
+	if c := codes(a.Findings()); len(c) != 1 || c["plain-sip"] != 1 {
+		t.Fatal(c)
+	}
+	calls := a.Calls()
+	c := calls[0]
+	if c.State != "answered" || c.From != "201" || c.To != "202" || c.PDD != 0.3 || c.Duration != 10.2 || c.Codec != "PCMU" || c.SRTP || len(c.Streams) != 2 || c.MOS < 4.3 {
+		t.Fatalf("%+v", c)
+	}
+	st := a.Streams()
+	if st[0].Lost != 0 || st[0].Jitter != 0 || st[0].Ptime != 20 || st[0].Call != "call-1" || st[0].DSCP != 46 || !st[0].RTCP || st[0].RTT != 40 || st[0].Reports != 1 || st[0].RemoteJit != 1 {
+		t.Fatalf("%+v", st[0])
+	}
+	if st[0].SrcLabel != "201" || st[0].DstLabel != "202" {
+		t.Fatalf("%+v", st[0])
+	}
+	d, ok := a.Call("call-1")
+	if !ok || len(d.Parties) != 3 || d.Labels[1] != "OfficePBX" || len(d.Ladder) != 13 || d.Ladder[0].Label != "INVITE" || !d.Ladder[0].SDP || d.Offer == nil || d.Answered == nil ||
+		d.Offer.Codecs[1] != "telephone-event/8000" || len(d.Media) != 2 || len(d.Media[0].Series) == 0 {
+		t.Fatalf("%+v", d)
+	}
+	if _, ok := a.Call("nope"); ok {
+		t.Fatal("unknown call")
+	}
+	eps := a.Endpoints()
+	kinds := map[string]string{}
+	for _, e := range eps {
+		kinds[e.Addr] = e.Kind
+	}
+	if kinds["192.0.2.5"] != "pbx" || kinds["192.0.2.21"] != "phone" || kinds["192.0.2.22"] != "phone" {
+		t.Fatal(kinds)
+	}
+	e, ok := a.Endpoint(netip.MustParseAddr("::ffff:192.0.2.21"))
+	if !ok || e.Label != "201" || e.Requests["REGISTER"] != 2 || len(e.Calls) != 1 || len(e.Streams) != 2 || e.Packets != 500 || !e.Local {
+		t.Fatalf("%+v", e)
+	}
+	if _, ok := a.Endpoint(netip.MustParseAddr("192.0.2.99")); ok {
+		t.Fatal("unknown endpoint")
+	}
+	sd, ok := a.Stream(st[1].ID)
+	if !ok || sd.Step != 1 || sd.Series[0].Packets == 0 {
+		t.Fatalf("%+v", sd)
+	}
+	if _, ok := a.Stream("s99"); ok {
+		t.Fatal("unknown stream")
+	}
+	act := a.Activity()
+	if len(act.RTP) == 0 || act.RTP[5] != 100 || act.SIP[0] == 0 {
+		t.Fatalf("%+v", act)
+	}
+}
