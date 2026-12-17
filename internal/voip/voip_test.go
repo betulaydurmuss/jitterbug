@@ -505,3 +505,50 @@ func TestPolicyFindings(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 }
+
+func TestSRTPAndEvents(t *testing.T) {
+	l := newLab(t, "require srtp")
+	l.dial(0, "secure", desk1, pbx, desk2, "201", "202", m1, m2, true, 96, 101)
+	a := &flow{src: m1, dst: m2, ssrc: 1, pt: 96, step: 960, dscp: 46}
+	l.play(a, 2.1, 200, nil, nil)
+	// DTMF on the same source: its own clock, but in the same sequence.
+	for i := range 5 {
+		p := rtp.Packet{PayloadType: 101, Seq: a.seq, Timestamp: a.ts, SSRC: 1, Payload: []byte{1, 0, 0, 160}}
+		a.seq++
+		l.send(at(6.1+float64(i)*0.05), m1, m2, 46, p.Marshal())
+	}
+	l.play(a, 6.5, 100, nil, nil)
+	if c := codes(l.a.Findings()); c["srtp-required"] != 0 || c["packet-loss"] != 0 || c["timestamp-jump"] != 0 {
+		t.Fatal(c)
+	}
+	s := l.a.Streams()[0]
+	if s.Codec != "opus" || s.Rate != 48000 || !s.Encrypted || s.Lost != 0 || s.Ptime != 20 {
+		t.Fatalf("%+v", s)
+	}
+	if c := l.a.Calls()[0]; !c.SRTP || c.Codec != "opus" {
+		t.Fatalf("%+v", c)
+	}
+	// A dynamic type nobody described.
+	l2 := newLab(t, "")
+	l2.play(&flow{src: m1, dst: m2, ssrc: 2, pt: 120, dscp: 46}, 0, 60, nil, nil)
+	if s := l2.a.Streams()[0]; s.Codec != "PT 120" || s.Call != "" {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestNotAStream(t *testing.T) {
+	l := newLab(t, "")
+	// Random datagrams that look like RTP once but never in sequence.
+	for i := range 30 {
+		p := rtp.Packet{Seq: uint16(i * 977), SSRC: uint32(i % 3)} //nolint:gosec // small test numbers
+		l.send(at(float64(i)), "192.0.2.50:40000", "192.0.2.51:40002", 0, p.Marshal())
+	}
+	if s := l.a.Summary(); s.Streams != 0 || s.RTP != 0 || s.Endpoints != 0 {
+		t.Fatalf("%+v", s)
+	}
+	if len(l.a.Streams()) != 0 || len(l.a.Activity().RTP) != 0 {
+		t.Fatal("junk counted")
+	}
+	// A broken RTP packet is skipped.
+	l.send(at(40), "192.0.2.50:40000", "192.0.2.51:40002", 0, []byte{0x90, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1})
+}
