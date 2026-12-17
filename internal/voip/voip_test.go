@@ -306,3 +306,36 @@ func TestCleanCall(t *testing.T) {
 		t.Fatalf("%+v", act)
 	}
 }
+
+func TestImpairments(t *testing.T) {
+	l := newLab(t, "max-loss 1%\nmax-jitter 20ms\njitter-buffer 40ms\nmin-mos 4")
+	l.dial(0, "wan", desk1, pbx, "198.51.100.20:5060", "201", "0215550100", m1, "198.51.100.30:20000", false, 18)
+	// Out: bursts of four lost packets every 50, jitter up to 60ms, and
+	// a duplicate and a reordered pair.
+	out := &flow{src: m1, dst: "198.51.100.30:20000", ssrc: 7, pt: 18, seq: 65500, dscp: 46}
+	l.play(out, 2.1, 1500, func(i int) bool { return i%50 >= 46 }, func(i int) float64 { return l.rng.Float64() * 0.08 })
+	// In: random loss of 2%, steady timing, no DSCP.
+	in := &flow{src: "198.51.100.30:20000", dst: m1, ssrc: 8, pt: 18}
+	l.play(in, 2.1, 1500, func(int) bool { return l.rng.Float64() < 0.02 }, nil)
+	fs := l.a.Findings()
+	c := codes(fs)
+	for _, code := range []string{"poor-mos", "packet-loss", "burst-loss", "high-jitter", "late-packets", "no-dscp", "missing-rtcp"} {
+		if c[code] == 0 {
+			t.Errorf("no %s in %v", code, c)
+		}
+	}
+	st := l.a.Streams()
+	o, i := st[0], st[1]
+	if o.Expected != 1496 || o.Lost != 116 || o.Burst < 3 || o.MOS >= 3.1 || o.Codec != "G729" || o.Late == 0 {
+		t.Fatalf("%+v", o)
+	}
+	if i.Burst > 1.5 || i.Loss < 1 || i.Loss > 3 || i.DSCP != 0 || i.Jitter > 1 {
+		t.Fatalf("%+v", i)
+	}
+	if f := find(t, fs, "no-dscp", i.ID); f.Detail != "sent with DSCP 0, not 46" {
+		t.Fatal(f.Detail)
+	}
+	if c["low-mos"] == 0 {
+		t.Errorf("incoming stream should be below the policy: %+v", i)
+	}
+}
