@@ -552,3 +552,29 @@ func TestNotAStream(t *testing.T) {
 	// A broken RTP packet is skipped.
 	l.send(at(40), "192.0.2.50:40000", "192.0.2.51:40002", 0, []byte{0x90, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1})
 }
+
+func TestLimits(t *testing.T) {
+	l := newLab(t, "", func(o *Options) {
+		o.MaxStreams, o.MaxCalls, o.MaxEndpoints, o.MaxFindings, o.MaxSeconds = 2, 1, 3, 1, 10
+	})
+	cleanCall(l)
+	l.play(&flow{src: "192.0.2.30:20000", dst: "192.0.2.31:20000", ssrc: 3}, 20, 10, nil, nil)
+	l.dial(30, "second", desk1, pbx, desk2, "201", "202", m1, m2, false, 0)
+	l.sip(at(40), "192.0.2.77:5060", pbx, req("OPTIONS", "sip:pbx", "o", "a", "b", 1))
+	l.send(at(41), desk1, pbx, 0, []byte("SIP/2.0 x\r\n\r\n"))
+	s := l.a.Summary()
+	if s.Streams != 2 || s.Dropped != 10 || s.Calls != 1 || s.Endpoints != 3 || len(l.a.Findings()) != 1 {
+		t.Fatalf("%+v", s)
+	}
+	// Timelines merge as a capture grows long.
+	var tl timeline
+	for i := range 1300 {
+		tl.at(t0.Add(time.Duration(i)*time.Second), 86400).packets++
+	}
+	if tl.step != 4 || len(tl.buckets) != 325 || tl.buckets[0].packets != 4 {
+		t.Fatalf("%d %d", tl.step, len(tl.buckets))
+	}
+	if b := tl.at(t0.Add(-time.Hour), 10); b != &tl.buckets[0] {
+		t.Fatal("before the start is the first step")
+	}
+}
