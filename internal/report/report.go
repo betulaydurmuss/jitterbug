@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -338,6 +339,212 @@ func endpointRows(es []voip.Endpoint) [][]string {
 // Endpoints writes one line per endpoint.
 func Endpoints(w io.Writer, es []voip.Endpoint, format string) error {
 	return rows(w, format, es, endpointHead, endpointRows(es))
+}
+
+// doc writes a detail page: a title, a table of settings, sections and
+// the findings.
+type doc struct {
+	b  strings.Builder
+	md bool
+}
+
+func (d *doc) title(kind, name string) {
+	if d.md {
+		fmt.Fprintf(&d.b, "# %s %s\n\n", kind, mdEscape(name))
+	} else {
+		fmt.Fprintf(&d.b, "%s %s\n\n", strings.ToLower(kind), name)
+	}
+}
+
+func (d *doc) head(s string) {
+	if d.md {
+		fmt.Fprintf(&d.b, "\n## %s\n\n", s)
+	} else {
+		fmt.Fprintf(&d.b, "\n%s\n", strings.ToUpper(s))
+	}
+}
+
+func (d *doc) table(head []string, rows [][]string) error { return table(&d.b, d.md, head, rows) }
+
+func (d *doc) findings(fs []voip.Finding) {
+	d.head("Findings")
+	if len(fs) == 0 {
+		d.b.WriteString("None.\n")
+	}
+	for _, f := range fs {
+		if d.md {
+			fmt.Fprintf(&d.b, "- **%s** %s: %s\n", f.Level, mdEscape(f.Title), mdEscape(f.Detail))
+		} else {
+			fmt.Fprintf(&d.b, "%-4s  %s: %s\n", f.Level, f.Code, f.Detail)
+		}
+	}
+}
+
+func detail(w io.Writer, format string, v any, fill func(d *doc) error) error {
+	if err := checkFormat(format); err != nil {
+		return err
+	}
+	if format == JSON {
+		return writeJSON(w, v)
+	}
+	d := &doc{md: format == Markdown}
+	return flush(w, &d.b, fill(d))
+}
+
+func media(m *voip.Media) string {
+	if m == nil {
+		return "-"
+	}
+	s := fmt.Sprintf("%s %s %s", m.Endpoint, m.Proto, strings.Join(m.Codecs, " "))
+	if m.Direction != "" && m.Direction != "sendrecv" {
+		s += " " + m.Direction
+	}
+	return s
+}
+
+// CallDetail writes one call in full: its parties, the SIP ladder, what
+// was offered and answered, its media and its findings.
+func CallDetail(w io.Writer, c voip.CallDetail, format string) error {
+	return detail(w, format, c, func(d *doc) error {
+		d.title("Call", c.ID)
+		state := c.State
+		if c.Status > 0 {
+			state += fmt.Sprintf(" (%d %s)", c.Status, c.Reason)
+		}
+		settings := [][]string{
+			{"from", c.From},
+			{"to", c.To},
+			{"state", state},
+			{"invite", clockTime(c.Invite)},
+			{"setup", secs(c.PDD)},
+			{"length", secs(c.Duration)},
+			{"offer", media(c.Offer)},
+			{"answer", media(c.Answered)},
+			{"agents", orDash(strings.Join(c.Agents, ", "))},
+		}
+		if err := d.table([]string{"setting", "value"}, settings); err != nil {
+			return err
+		}
+		d.head("Ladder")
+		ladder := make([][]string, 0, len(c.Ladder))
+		for _, s := range c.Ladder {
+			label := s.Label
+			if s.SDP {
+				label += " (SDP)"
+			}
+			ladder = append(ladder, []string{fmt.Sprintf("+%.3fs", s.T), s.From, s.To, label})
+		}
+		if err := d.table([]string{"time", "from", "to", "message"}, ladder); err != nil {
+			return err
+		}
+		if len(c.Media) > 0 {
+			d.head("Media")
+			ss := make([]voip.Stream, 0, len(c.Media))
+			for _, m := range c.Media {
+				ss = append(ss, m.Stream)
+			}
+			if err := d.table(streamHead, streamRows(ss)); err != nil {
+				return err
+			}
+		}
+		d.findings(c.Findings)
+		return nil
+	})
+}
+
+// StreamDetail writes one stream in full, with its quality over time.
+func StreamDetail(w io.Writer, s voip.StreamDetail, format string) error {
+	return detail(w, format, s, func(d *doc) error {
+		d.title("Stream", s.ID+" "+s.SSRC)
+		mark := fmt.Sprint(s.DSCP)
+		if s.DSCP == 46 {
+			mark += " (EF)"
+		}
+		remote := "-"
+		if s.Reports > 0 {
+			remote = fmt.Sprintf("%d reports: %.1f%% lost, %.1fms jitter, %.0fms round trip", s.Reports, s.RemoteLoss, s.RemoteJit, s.RTT)
+		}
+		settings := [][]string{
+			{"from", party(s.SrcLabel, s.Src)},
+			{"to", party(s.DstLabel, s.Dst)},
+			{"call", orDash(s.Call)},
+			{"codec", fmt.Sprintf("%s (payload type %d, %d Hz, %gms packets)", s.Codec, s.PT, s.Rate, s.Ptime)},
+			{"packets", fmt.Sprintf("%d of %d, %d lost, %d late, %d duplicated, %d out of order", s.Packets, s.Expected, s.Lost, s.Late, s.Duplicates, s.OutOfOrder)},
+			{"jitter", fmt.Sprintf("%.1fms mean, %.1fms at most; longest gap %.0fms", s.Jitter, s.MaxJitter, s.MaxGap)},
+			{"burst ratio", fmt.Sprintf("%.2f", s.Burst)},
+			{"score", fmt.Sprintf("MOS %s, R %.0f, %.0fms mouth to ear", mos(s.MOS), s.R, s.Delay)},
+			{"DSCP", mark},
+			{"receiver reports", remote},
+			{"heard", clockTime(s.First) + " to " + clockTime(s.Last)},
+		}
+		if err := d.table([]string{"setting", "value"}, settings); err != nil {
+			return err
+		}
+		d.head(fmt.Sprintf("Over time (%gs steps)", s.Step))
+		series := make([][]string, 0, len(s.Series))
+		for _, p := range s.Series {
+			series = append(series, []string{fmt.Sprintf("+%gs", p.T), fmt.Sprint(p.Packets), fmt.Sprint(p.Lost), fmt.Sprint(p.Late), fmt.Sprintf("%.1fms", p.Jitter)})
+		}
+		if err := d.table([]string{"time", "packets", "lost", "late", "jitter"}, series); err != nil {
+			return err
+		}
+		d.findings(s.Findings)
+		return nil
+	})
+}
+
+// EndpointDetail writes one endpoint in full: what it is, what it sent,
+// its calls and streams, and its findings.
+func EndpointDetail(w io.Writer, e voip.EndpointDetail, format string) error {
+	return detail(w, format, e, func(d *doc) error {
+		name := e.Addr
+		if e.Label != e.Addr {
+			name = e.Label + " " + e.Addr
+		}
+		d.title("Endpoint", name)
+		where := "inside the network"
+		if !e.Local {
+			where = "outside the network"
+		}
+		var reqs []string
+		for _, m := range sortedKeys(e.Requests) {
+			reqs = append(reqs, fmt.Sprintf("%d %s", e.Requests[m], m))
+		}
+		settings := [][]string{
+			{"kind", e.Kind},
+			{"where", where},
+			{"users", orDash(strings.Join(e.Users, ", "))},
+			{"agents", orDash(strings.Join(e.Agents, ", "))},
+			{"requests", orDash(strings.Join(reqs, ", "))},
+			{"media", fmt.Sprintf("%d packets sent", e.Packets)},
+		}
+		if err := d.table([]string{"setting", "value"}, settings); err != nil {
+			return err
+		}
+		if len(e.Calls) > 0 {
+			d.head("Calls")
+			if err := d.table(callHead, callRows(e.Calls)); err != nil {
+				return err
+			}
+		}
+		if len(e.Streams) > 0 {
+			d.head("Streams")
+			if err := d.table(streamHead, streamRows(e.Streams)); err != nil {
+				return err
+			}
+		}
+		d.findings(e.Findings)
+		return nil
+	})
+}
+
+func sortedKeys(m map[string]int) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func orDash(s string) string {
