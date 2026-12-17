@@ -59,3 +59,40 @@ func TestLimitsDefault(t *testing.T) {
 		t.Fatal(p.DSCP)
 	}
 }
+
+type failReader struct{}
+
+func (failReader) Read([]byte) (int, error) { return 0, errBoom }
+
+func TestLoadErrors(t *testing.T) {
+	for _, c := range []struct{ text, want string }{
+		{"nonsense", `p:1: unknown statement "nonsense"`},
+		{"network", "network needs at least one prefix"},
+		{"network 192.0.2.1/24", "host bits set; did you mean 192.0.2.0/24?"},
+		{"network nowhere", "is not a prefix"},
+		{"network 192.0.2.0/24 192.0.2.0/24", "listed twice"},
+		{"sip-server", "at least one address"},
+		{"sip-server 224.0.0.1", "not a unicast IP address"},
+		{"sip-server pbx", "not a unicast IP address"},
+		{"min-mos 5", "from 1 to 4.5"},
+		{"min-mos", "takes one value"},
+		{"max-jitter fast", "duration such as 30ms"},
+		{"max-jitter 2m", "duration such as 30ms"},
+		{"jitter-buffer 1 2", "takes one value"},
+		{"max-setup", "takes one value"},
+		{"max-loss 0", "percentage"},
+		{"max-loss", "takes one value"},
+		{"dscp 64", "from 1 to 63"},
+		{"dscp", "takes one value"},
+		{"require tls", "require takes srtp"},
+		{"\n\n" + strings.Repeat("x", maxLine+1), "p:3: line longer than"},
+	} {
+		_, err := Load(strings.NewReader(c.text), "p")
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%.30q: %v", c.text, err)
+		}
+	}
+	if _, err := Load(failReader{}, "p"); !errors.Is(err, errBoom) {
+		t.Fatal(err)
+	}
+}
