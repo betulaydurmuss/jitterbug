@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -215,4 +217,163 @@ func User(v string) string {
 	return v
 }
 
+// Media is one m= section of an SDP body.
+type Media struct {
+	Kind  string `json:"kind"`
+	Addr  netip.Addr
+	Port  uint16 `json:"port"`
+	Proto string `json:"proto"`
+	// Types maps the payload types offered to their codec names, in the
+	// form "PCMU/8000".
+	Types map[uint8]string `json:"types"`
+	Order []uint8          `json:"order"`
+	// Direction is sendrecv, sendonly, recvonly or inactive.
+	Direction string `json:"direction"`
+	Ptime     int    `json:"ptime,omitempty"`
+	// Crypto is set when keys for SRTP are offered with a=crypto, or the
+	// profile is a secure one.
+	Crypto bool `json:"crypto"`
+}
+
+// Endpoint is where the media should arrive.
+func (m Media) Endpoint() netip.AddrPort { return netip.AddrPortFrom(m.Addr, m.Port) }
+
+// SDP is a session description.
+type SDP struct {
+	Origin string
+	Addr   netip.Addr
+	Media  []Media
+}
+
+// Audio returns the first audio section.
+func (s SDP) Audio() (Media, bool) {
+	for _, m := range s.Media {
+		if m.Kind == "audio" {
+			return m, true
+		}
+	}
+	return Media{}, false
+}
+
+// ParseSDP reads a session description. Lines it does not need are
+// skipped; a broken one it needs is an error.
+func ParseSDP(b []byte) (SDP, error) {
+	var s SDP
+	var cur *Media
+	for _, line := range strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n") {
+		if len(line) < 2 || line[1] != '=' {
+			continue
+		}
+		v := line[2:]
+		switch line[0] {
+		case 'o':
+			s.Origin = v
+		case 'c':
+			f := strings.Fields(v)
+			if len(f) < 3 {
+				return SDP{}, fmt.Errorf("sdp: bad connection %q", v)
+			}
+			a, err := netip.ParseAddr(strings.Split(f[2], "/")[0])
+			if err != nil {
+				return SDP{}, fmt.Errorf("sdp: bad connection %q", v)
+			}
+			if cur != nil {
+				cur.Addr = a
+			} else {
+				s.Addr = a
+			}
+		case 'm':
+			f := strings.Fields(v)
+			if len(f) < 3 {
+				return SDP{}, fmt.Errorf("sdp: bad media %q", v)
+			}
+			port, err := strconv.ParseUint(strings.Split(f[1], "/")[0], 10, 16)
+			if err != nil {
+				return SDP{}, fmt.Errorf("sdp: bad media port %q", f[1])
+			}
+			m := Media{Kind: f[0], Port: uint16(port), Proto: f[2], Types: map[uint8]string{}, Direction: "sendrecv", Addr: s.Addr,
+				Crypto: strings.Contains(f[2], "SAVP")}
+			for _, t := range f[3:] {
+				pt, err := strconv.ParseUint(t, 10, 7)
+				if err != nil {
+					continue
+				}
+				m.Order = append(m.Order, uint8(pt))
+				if c, ok := staticNames[uint8(pt)]; ok {
+					m.Types[uint8(pt)] = c
+				}
+			}
+			s.Media = append(s.Media, m)
+			cur = &s.Media[len(s.Media)-1]
+		case 'a':
+			if cur == nil {
+				continue
+			}
+			name, val, _ := strings.Cut(v, ":")
+			switch name {
+			case "rtpmap":
+				pt, codec, ok := strings.Cut(val, " ")
+				n, err := strconv.ParseUint(pt, 10, 7)
+				if ok && err == nil {
+					cur.Types[uint8(n)] = strings.TrimSpace(codec)
+				}
+			case "ptime":
+				cur.Ptime, _ = strconv.Atoi(strings.TrimSpace(val))
+			case "crypto":
+				cur.Crypto = true
+			case "sendrecv", "sendonly", "recvonly", "inactive":
+				cur.Direction = name
+			}
+		}
+	}
+	return s, nil
+}
+
 var staticNames = map[uint8]string{0: "PCMU/8000", 3: "GSM/8000", 4: "G723/8000", 8: "PCMA/8000", 9: "G722/8000", 13: "CN/8000", 18: "G729/8000"}
+
+// Codec splits "opus/48000/2" into its name and clock rate.
+func Codec(s string) (string, int) {
+	f := strings.Split(s, "/")
+	rate := 0
+	if len(f) > 1 {
+		rate, _ = strconv.Atoi(f[1])
+	}
+	return f[0], rate
+}
+
+// Marshal writes the description of one audio stream.
+func (m Media) Marshal(origin string) []byte {
+	var b strings.Builder
+	ip := "IP4"
+	if m.Addr.Is6() {
+		ip = "IP6"
+	}
+	fmt.Fprintf(&b, "v=0\r\no=%s\r\ns=call\r\nc=IN %s %s\r\nt=0 0\r\n", origin, ip, m.Addr)
+	types := m.Order
+	if len(types) == 0 {
+		for pt := range m.Types {
+			types = append(types, pt)
+		}
+		sort.Slice(types, func(i, j int) bool { return types[i] < types[j] })
+	}
+	fmt.Fprintf(&b, "m=%s %d %s", m.Kind, m.Port, m.Proto)
+	for _, pt := range types {
+		fmt.Fprintf(&b, " %d", pt)
+	}
+	b.WriteString("\r\n")
+	for _, pt := range types {
+		if c, ok := m.Types[pt]; ok {
+			fmt.Fprintf(&b, "a=rtpmap:%d %s\r\n", pt, c)
+		}
+	}
+	if m.Ptime > 0 {
+		fmt.Fprintf(&b, "a=ptime:%d\r\n", m.Ptime)
+	}
+	if m.Crypto && !strings.Contains(m.Proto, "SAVP") {
+		b.WriteString("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:ZGVtby1rZXktbm90LXNlY3JldC0wMTIzNDU2Nzg5\r\n")
+	}
+	if m.Direction != "" {
+		fmt.Fprintf(&b, "a=%s\r\n", m.Direction)
+	}
+	return []byte(b.String())
+}
