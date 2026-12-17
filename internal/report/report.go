@@ -287,6 +287,11 @@ func callRows(cs []voip.Call) [][]string {
 	return out
 }
 
+// Calls writes one line per call.
+func Calls(w io.Writer, cs []voip.Call, format string) error {
+	return rows(w, format, cs, callHead, callRows(cs))
+}
+
 var streamHead = []string{"Stream", "From", "To", "Codec", "Packets", "Loss", "Late", "Jitter", "Burst", "DSCP", "MOS", "Worst"}
 
 func party(label, addr string) string {
@@ -306,7 +311,34 @@ func streamRows(ss []voip.Stream) [][]string {
 	return out
 }
 
+// Streams writes one line per media stream.
+func Streams(w io.Writer, ss []voip.Stream, format string) error {
+	return rows(w, format, ss, streamHead, streamRows(ss))
+}
+
 var endpointHead = []string{"Endpoint", "Name", "Kind", "Users", "Agent", "SIP", "Calls", "Streams", "MOS", "Worst"}
+
+func endpointRows(es []voip.Endpoint) [][]string {
+	out := make([][]string, 0, len(es))
+	for _, e := range es {
+		name := e.Label
+		if name == e.Addr {
+			name = "-"
+		}
+		addr := e.Addr
+		if !e.Local {
+			addr += " (outside)"
+		}
+		out = append(out, []string{addr, name, e.Kind, orDash(list(e.Users, 3)), orDash(list(e.Agents, 1)), fmt.Sprint(e.SIP), fmt.Sprint(e.Calls),
+			fmt.Sprint(e.Streams), mos(e.MOS), orDash(e.Level)})
+	}
+	return out
+}
+
+// Endpoints writes one line per endpoint.
+func Endpoints(w io.Writer, es []voip.Endpoint, format string) error {
+	return rows(w, format, es, endpointHead, endpointRows(es))
+}
 
 func orDash(s string) string {
 	if s == "" {
