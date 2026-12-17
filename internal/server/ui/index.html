@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jitterbug</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="bar">
+  <div class="bar-in">
+    <a class="brand" href="#/calls" aria-label="jitterbug calls">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h3l2-6 3 12 3-9 2 5 2-2h5"/></svg>
+      <span>jitterbug</span>
+    </a>
+    <nav class="tabs-nav" aria-label="Pages">
+      <a href="#/calls" data-page="calls">Calls</a>
+      <a href="#/streams" data-page="streams">Streams</a>
+      <a href="#/endpoints" data-page="endpoints">Endpoints</a>
+      <a href="#/findings" data-page="findings">Findings</a>
+      <a href="#/policy" data-page="policy">Policy</a>
+      <a href="#/captures" data-page="captures">Captures</a>
+      <a href="#/about" data-page="about">About</a>
+    </nav>
+    <label class="picker">
+      <span id="conn" class="conn" title="connecting"></span>
+      <select id="capture-pick" aria-label="Capture"></select>
+    </label>
+  </div>
+</header>
+<main id="page" tabindex="-1"></main>
+</body>
+</html>
