@@ -360,3 +360,41 @@ func TestReorderAndWrap(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 }
+
+func TestOneWayMismatchAndInjection(t *testing.T) {
+	l := newLab(t, "")
+	l.dial(0, "nat", desk1, pbx, "203.0.113.40:5060", "201", "remote", m1, "203.0.113.40:4000", false, 8)
+	out := &flow{src: m1, dst: "203.0.113.40:4000", ssrc: 21, pt: 8, dscp: 46}
+	l.play(out, 2.1, 400, nil, nil)
+	l.hangup(12, "nat", desk1, pbx, "203.0.113.40:5060", "201", "remote")
+
+	l.dial(20, "mismatch", desk1, pbx, desk2, "201", "202", "192.0.2.21:16390", "192.0.2.22:16390", false, 0)
+	l.play(&flow{src: "192.0.2.21:16390", dst: "192.0.2.22:16390", ssrc: 31, pt: 18, dscp: 46}, 22.1, 300, nil, nil)
+	l.play(&flow{src: "192.0.2.22:16390", dst: "192.0.2.21:16390", ssrc: 32, pt: 0, dscp: 46}, 22.1, 300, nil, nil)
+	// Someone else plays into desk 2 with desk 1's SSRC.
+	l.play(&flow{src: "192.0.2.66:30000", dst: "192.0.2.22:16390", ssrc: 31, pt: 18, seq: 9000, dscp: 46}, 24, 60, nil, nil)
+	// Desk 1 is put on hold and resumes with a new source.
+	l.play(&flow{src: "192.0.2.21:16390", dst: "192.0.2.22:16390", ssrc: 33, pt: 18, dscp: 46}, 30, 100, nil, nil)
+	fs := l.a.Findings()
+	if f := find(t, fs, "one-way-audio", "nat"); !strings.Contains(f.Detail, "400 packets reached 203.0.113.40:4000 (remote), but nothing reached 192.0.2.21:16384 (201)") {
+		t.Fatal(f.Detail)
+	}
+	if f := find(t, fs, "codec-mismatch", "s2"); f.Detail != "sends payload type 18 (G729) where the receiver offered PCMU/8000" {
+		t.Fatal(f.Detail)
+	}
+	inj := find(t, fs, "rtp-injection", "s4")
+	if !strings.Contains(inj.Detail, "192.0.2.66 sent 60 packets with SSRC 0x0000001f, the source of 192.0.2.21's stream") || len(inj.Hosts) != 3 {
+		t.Fatal(inj)
+	}
+	if f := find(t, fs, "ssrc-change", "s5"); f.Detail != "SSRC changed from 0x0000001f to 0x00000021 on 192.0.2.21:16390 → 192.0.2.22:16390" {
+		t.Fatal(f.Detail)
+	}
+	// The other direction of a one-way call.
+	l2 := newLab(t, "")
+	l2.dial(0, "back", desk1, pbx, desk2, "201", "202", m1, m2, false, 0)
+	l2.play(&flow{src: m2, dst: m1, ssrc: 5, dscp: 46}, 2.1, 300, nil, nil)
+	l2.hangup(9, "back", desk1, pbx, desk2, "201", "202")
+	if f := find(t, l2.a.Findings(), "one-way-audio", "back"); !strings.HasPrefix(f.Detail, "300 packets reached 192.0.2.21:16384 (201), but nothing reached 192.0.2.22:16384 (202)") {
+		t.Fatal(f.Detail)
+	}
+}
