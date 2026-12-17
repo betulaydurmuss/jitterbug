@@ -2,10 +2,14 @@ package demo
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"io"
 	"maps"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/betulaydurmuss/jitterbug/internal/packet"
 	"github.com/betulaydurmuss/jitterbug/internal/pcap"
@@ -212,4 +216,70 @@ func TestFramesAreStable(t *testing.T) {
 			t.Fatal("outside the capture", a[i].At)
 		}
 	}
+}
+
+func TestWritePcap(t *testing.T) {
+	var buf bytes.Buffer
+	n, err := WritePcap(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := pcap.NewReader(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for {
+		p, err := r.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Link != pcap.LinkEthernet || count == 0 && !p.Time.Equal(Start.Add(Frames()[0].At)) {
+			t.Fatalf("%+v", p)
+		}
+		count++
+	}
+	if count != n {
+		t.Fatal(count, n)
+	}
+	if _, err := WritePcap(failWriter{}); err == nil {
+		t.Fatal("write error lost")
+	}
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+func TestReplayStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	n := 0
+	done := make(chan struct{})
+	go func() {
+		Replay(ctx, 1000, func(pcap.Packet) {
+			n++
+			if n == 50 {
+				cancel()
+			}
+		})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("replay did not stop")
+	}
+	if n < 50 || n > 20000 {
+		t.Fatal(n)
+	}
+	m := 0
+	Replay(context.Background(), 1e9, func(pcap.Packet) { m++ })
+	if m != len(Frames()) {
+		t.Fatal(m)
+	}
+	// Speed 0 means real time; a cancelled replay returns at once.
+	Replay(ctx, 0, func(pcap.Packet) { t.Fatal("frame after cancel") })
 }
