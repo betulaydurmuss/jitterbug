@@ -578,3 +578,49 @@ func TestLimits(t *testing.T) {
 		t.Fatal("before the start is the first step")
 	}
 }
+
+func TestLearn(t *testing.T) {
+	l := newLab(t, "")
+	cleanCall(l)
+	d := l.a.Learn()
+	p := d.Policy
+	if len(p.Networks) != 1 || len(p.SIPServers) != 1 || p.SIPServers[0].String() != "192.0.2.5" || p.DSCP != 46 || p.RequireSRTP || len(d.Skipped) != 0 {
+		t.Fatalf("%+v %+v", p, d.Skipped)
+	}
+	// A registrar that guesses passwords is not learned; mixed marks and
+	// mixed SRTP are reported.
+	l.sip(at(20), "192.0.2.23:5060", "203.0.113.98:5060", req("REGISTER", "sip:x", "r", "203", "203", 1))
+	l.sip(at(20.1), "203.0.113.98:5060", "192.0.2.23:5060", resp(200, "OK", req("REGISTER", "sip:x", "r", "203", "203", 1)))
+	for i := range 12 {
+		l.sip(at(21+float64(i)), "203.0.113.98:5060", pbx, req("REGISTER", "sip:pbx", "b", "201", "201", i, sip.Header{Name: "Authorization", Value: "Digest"}))
+	}
+	l.dial(40, "sec", desk1, pbx, desk2, "201", "202", "192.0.2.21:17000", "192.0.2.22:17000", true, 0)
+	l.play(&flow{src: "192.0.2.21:17000", dst: "192.0.2.22:17000", ssrc: 50, dscp: 34}, 42, 100, nil, nil)
+	d = l.a.Learn()
+	skipped := map[string]bool{}
+	for _, s := range d.Skipped {
+		skipped[s.Subject] = true
+	}
+	if !skipped["203.0.113.98"] || !skipped["require srtp"] || !skipped["dscp"] || d.Policy.DSCP != 0 || len(d.Policy.SIPServers) != 1 {
+		t.Fatalf("%+v %+v", d.Policy, d.Skipped)
+	}
+	// Unmarked voice everywhere.
+	l2 := newLab(t, "network 192.0.2.0/24")
+	l2.play(&flow{src: m1, dst: m2, ssrc: 1}, 0, 60, nil, nil)
+	if d := l2.a.Learn(); len(d.Skipped) != 1 || d.Skipped[0].Reason != "no voice stream was marked" || len(d.Policy.Networks) != 1 {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestNetworksWithoutRegistrations(t *testing.T) {
+	l := newLab(t, "")
+	l.dial(0, "c", desk1, pbx, desk2, "201", "202", m1, m2, false, 0)
+	if n := l.a.Summary().Networks; len(n) != 1 || n[0] != "192.0.2.0/24" {
+		t.Fatal(n)
+	}
+	l6 := newLab(t, "")
+	l6.sip(at(0), "[2001:db8:1::21]:5060", "[2001:db8:1::5]:5060", req("OPTIONS", "sip:pbx", "o", "a", "b", 1))
+	if n := l6.a.Summary().Networks; len(n) != 1 || n[0] != "2001:db8:1::/64" {
+		t.Fatal(n)
+	}
+}
