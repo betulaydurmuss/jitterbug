@@ -2,11 +2,15 @@ package sip
 
 import (
 	"errors"
+	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 )
 
 func TestRoundTrip(t *testing.T) {
+	media := Media{Kind: "audio", Addr: netip.MustParseAddr("192.0.2.21"), Port: 16384, Proto: "RTP/AVP",
+		Types: map[uint8]string{0: "PCMU/8000", 101: "telephone-event/8000"}, Order: []uint8{0, 101}, Direction: "sendrecv", Ptime: 20}
 	invite := Message{Method: "INVITE", URI: "sip:202@192.0.2.5", Headers: []Header{
 		{"Via", "SIP/2.0/UDP 192.0.2.21:5060;branch=z9hG4bK-1"},
 		{"From", `"Desk 21" <sip:201@192.0.2.5>;tag=a1`},
@@ -14,7 +18,7 @@ func TestRoundTrip(t *testing.T) {
 		{"Call-ID", "c1@192.0.2.21"},
 		{"CSeq", "1 INVITE"},
 		{"Content-Type", "application/sdp"},
-	}, Body: []byte("v=0\r\n")}
+	}, Body: media.Marshal("desk21 1 1 IN IP4 192.0.2.21")}
 	got, err := Parse(invite.Marshal())
 	if err != nil {
 		t.Fatal(err)
@@ -28,6 +32,15 @@ func TestRoundTrip(t *testing.T) {
 	if User(got.Get("From")) != "201" || User(got.Get("t")) != "202" {
 		t.Fatal(got.Get("From"))
 	}
+	sdp, err := ParseSDP(got.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, ok := sdp.Audio()
+	if !ok || !reflect.DeepEqual(a, media) || a.Endpoint().String() != "192.0.2.21:16384" {
+		t.Fatalf("%+v", a)
+	}
+
 	ok200 := Message{Status: 200, Reason: "OK", Headers: []Header{{"Call-ID", "c1@192.0.2.21"}, {"CSeq", "1 INVITE"}}}
 	got, err = Parse(ok200.Marshal())
 	if err != nil || got.Request() || got.Status != 200 || got.Reason != "OK" || got.Body != nil {
@@ -105,5 +118,42 @@ func TestUser(t *testing.T) {
 		if got := User(in); got != want {
 			t.Errorf("%s: %q", in, got)
 		}
+	}
+}
+
+func TestSDP(t *testing.T) {
+	raw := "v=0\r\no=- 1 1 IN IP6 2001:db8::30\r\nc=IN IP6 2001:db8::30\r\nm=audio 4000 RTP/SAVP 96 junk 9\r\n" +
+		"a=rtpmap:96 opus/48000/2\r\na=rtpmap:bad\r\na=sendonly\r\nm=video 0 RTP/AVP 97\r\nc=IN IP4 192.0.2.30/127\r\na=inactive\r\nx\r\n"
+	s, err := ParseSDP([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := s.Audio()
+	if len(s.Media) != 2 || a.Port != 4000 || !a.Crypto || a.Direction != "sendonly" || a.Types[96] != "opus/48000/2" || a.Types[9] != "G722/8000" || a.Addr.String() != "2001:db8::30" {
+		t.Fatalf("%+v", s)
+	}
+	if v := s.Media[1]; v.Addr.String() != "192.0.2.30" || v.Direction != "inactive" {
+		t.Fatalf("%+v", v)
+	}
+	if _, ok := (SDP{}).Audio(); ok {
+		t.Fatal("no audio")
+	}
+	if n, r := Codec("opus/48000/2"); n != "opus" || r != 48000 {
+		t.Fatal(n, r)
+	}
+	if n, r := Codec("PCMU"); n != "PCMU" || r != 0 {
+		t.Fatal(n, r)
+	}
+	for _, bad := range []string{"c=IN IP4", "c=IN IP4 nowhere", "m=audio", "m=audio x RTP/AVP 0"} {
+		if _, err := ParseSDP([]byte(bad)); err == nil {
+			t.Errorf("%s: no error", bad)
+		}
+	}
+	// Built with SRTP keys on a plain profile, an IPv6 address and no
+	// order given.
+	m := Media{Kind: "audio", Addr: netip.MustParseAddr("2001:db8::31"), Port: 5000, Proto: "RTP/AVP", Types: map[uint8]string{8: "PCMA/8000", 0: "PCMU/8000"}, Crypto: true}
+	s, err = ParseSDP(m.Marshal("x"))
+	if a, _ := s.Audio(); err != nil || !a.Crypto || !reflect.DeepEqual(a.Order, []uint8{0, 8}) || a.Addr != m.Addr {
+		t.Fatalf("%+v %v", s, err)
 	}
 }
