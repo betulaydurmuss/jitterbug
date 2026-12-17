@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="500" height="96" viewBox="0 0 500 96">
+  <rect x="6" y="14" width="62" height="62" rx="14" fill="#a21caf"/>
+  <path d="M15 45h9l6-17 9 34 8-25 5 12 4-4h7" fill="none" stroke="#ffffff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="84" y="60" font-family="Segoe UI, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="44" font-weight="650" letter-spacing="-1" fill="#1c1917">jitterbug</text>
+  <text x="86" y="84" font-family="Segoe UI, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14" letter-spacing="0.3" fill="#78716c">how every call sounded, read from the packets</text>
+</svg>
