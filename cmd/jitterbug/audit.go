@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/betulaydurmuss/jitterbug/internal/capture"
+	"github.com/betulaydurmuss/jitterbug/internal/demo"
 	"github.com/betulaydurmuss/jitterbug/internal/policy"
 	"github.com/betulaydurmuss/jitterbug/internal/report"
 	"github.com/betulaydurmuss/jitterbug/internal/voip"
@@ -25,6 +26,8 @@ func init() {
 	register(command{"stream", "show one stream and its quality second by second", streamCmd})
 	register(command{"endpoints", "list the phones, servers and others that took part", endpointsCmd})
 	register(command{"endpoint", "show one endpoint: its calls, streams and findings", endpointCmd})
+	register(command{"learn", "write a policy from a capture of a healthy network", learnCmd})
+	register(command{"policy", "check a policy file or print an example", policyCmd})
 }
 
 // loadPolicy reads the policy file named, or returns nil for none.
@@ -239,6 +242,70 @@ var (
 		return report.EndpointDetail(w, d, f)
 	})
 )
+
+func learnCmd(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("learn", stderr, "capture.pcap[ng]...")
+	out := fs.String("o", "", "write the policy to this file instead of standard output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := files(fs); err != nil {
+		return err
+	}
+	names, err := expand(fs.Args())
+	if err != nil {
+		return err
+	}
+	c, err := load(context.Background(), names, voip.DefaultOptions(), os.Stdin)
+	if err != nil {
+		return err
+	}
+	d := c.Learn()
+	for _, s := range d.Skipped {
+		fmt.Fprintf(stderr, "jitterbug: left out %s: %s\n", s.Subject, s.Reason)
+	}
+	p := d.Policy
+	if len(p.SIPServers) == 0 && len(p.Networks) == 0 {
+		return errors.New("no phone registered and no call was set up in this capture: nothing to learn")
+	}
+	comment := "Learned by jitterbug from " + c.Info().Name + ".\nIt trusts the servers phones registered with: check each one before you rely on it."
+	if *out == "" {
+		return policy.Format(stdout, p, comment)
+	}
+	var b strings.Builder
+	if err := policy.Format(&b, p, comment); err != nil {
+		return err
+	}
+	if err := os.WriteFile(*out, []byte(b.String()), 0o600); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "wrote a policy with %s and %s to %s\n", count(len(p.Networks), "network"), count(len(p.SIPServers), "SIP server"), *out)
+	return err
+}
+
+func policyCmd(args []string, stdout, stderr io.Writer) error {
+	fs := newFlags("policy", stderr, "")
+	check := fs.String("check", "", "check a policy file and print it as jitterbug reads it")
+	example := fs.Bool("example", false, "print the policy of the demo capture as an example")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	switch {
+	case *check != "":
+		p, err := loadPolicy(*check)
+		if err != nil {
+			return err
+		}
+		l := p.Limits()
+		return policy.Format(stdout, p, fmt.Sprintf("%s: %s, %s; calls need MOS %.1f, jitter under %s, loss under %g%%.",
+			p.Source, count(len(p.Networks), "network"), count(len(p.SIPServers), "SIP server"), l.MinMOS, l.MaxJitter, l.MaxLoss))
+	case *example:
+		_, err := io.WriteString(stdout, demo.Policy)
+		return err
+	}
+	fs.Usage()
+	return errUsage
+}
 
 // count writes n with its noun, plural when n is not one.
 func count(n int, noun string) string {
